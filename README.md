@@ -65,6 +65,24 @@ Designed around **factual grounding**, Resumify extracts verifiable facts from y
 
 ---
 
+## Architecture & Low-Level Design
+
+```mermaid
+flowchart LR
+    UI["React 19 SPA (Editor, Preview, Studio, Toolkit)"] --> Engines["Deterministic Client Engines (Fact Extractor, 5-Factor Scorer, Keyword Matcher, FNV-1a Hash)"]
+    UI -->|"/api/ai/*"| API["Express / Vercel API (Auth, Rate Limit, XML Sanitizer, 30-35s Timeout, Zod)"]
+    API --> Gemini["Google Gemini API"]
+    UI --> Firebase["Firebase Auth & Cloud Firestore (Owner-Scoped Rules)"]
+```
+
+- **Zero-Hallucination Tailoring:** Extracts deterministic candidate facts and validates LLM change proposals against unverified fact IDs and fabricated numeric metrics before diff approval.
+- **Deterministic Sub-15ms Local Engines:** 5-factor weighted JD alignment scoring, punctuation-aware skill/alias matching (`C++`, `.NET`, `CI/CD` without `Java`/`JavaScript` false positives), and 32-bit FNV-1a staleness hashing run locally at zero LLM cost.
+- **Automated Verification:** 31 unit tests across 6 Vitest suites covering factual grounding, schema validation, skill matching, alignment scoring, date normalization, and user isolation.
+
+> See the full **[Low-Level Design (`docs/LLD.md`)](./docs/LLD.md)** for sequence diagrams, algorithm specs, latency/timeout budgets, test matrix, and scalability trade-offs.
+
+---
+
 ## Tech Stack
 
 | Layer | Technologies |
@@ -84,6 +102,8 @@ Designed around **factual grounding**, Resumify extracts verifiable facts from y
 .
 ├── api/
 │   └── index.ts                    # Vercel serverless entrypoint exporting Express app
+├── docs/
+│   └── LLD.md                      # Low-Level Design, latency budgets & test matrix
 ├── src/
 │   ├── components/
 │   │   ├── AICoachSidebar.tsx      # Context-aware Career Coach chat sidebar
