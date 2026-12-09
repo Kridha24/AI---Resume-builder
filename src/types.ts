@@ -13,7 +13,7 @@ export type {
   TailoringSession,
   AlignmentScore,
   AtsReviewResult,
-} from "./schemas";
+} from "./schemas.js";
 
 export type TemplateId = "modern" | "split" | "minimal" | "executive";
 export type FontSize = "sm" | "base" | "lg";

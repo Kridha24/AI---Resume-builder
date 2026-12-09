@@ -1,6 +1,6 @@
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import app from "./src/serverApp";
+import app from "./src/serverApp.js";
 
 const PORT = 3000;
 

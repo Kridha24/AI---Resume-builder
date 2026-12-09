@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { ResumeData } from "../types";
 import { getAuthToken } from "../firebase";
-import { ResumeDataSchema } from "../schemas";
+import { normalizeResumeData, parseResumeText } from "../utils/resumeParser";
 
 interface ResumeRecreatorProps {
   onParsed: (data: ResumeData) => void;
@@ -47,18 +47,24 @@ export default function ResumeRecreator({ onParsed, colorTheme }: ResumeRecreato
     const reader = new FileReader();
     if (isTxt) {
       reader.onload = (e) => {
-        const text = e.target?.result as string;
+        const text = (e.target?.result as string) || "";
         setRawText(text);
         setFileBase64(null); // No base64 needed for TXT files
+      };
+      reader.onerror = () => {
+        setError("Could not read text file.");
       };
       reader.readAsText(file);
     } else {
       // PDF - read as data URL to extract base64
       reader.onload = (e) => {
-        const result = e.target?.result as string;
-        const base64 = result.split(",")[1];
+        const result = (e.target?.result as string) || "";
+        const base64 = result.split(",")[1] || "";
         setFileBase64(base64);
         setRawText(""); // Clear rawText so we parse the file base64
+      };
+      reader.onerror = () => {
+        setError("Could not read uploaded PDF file.");
       };
       reader.readAsDataURL(file);
     }
@@ -98,9 +104,30 @@ export default function ResumeRecreator({ onParsed, colorTheme }: ResumeRecreato
     setSelectedFile(null);
     setFileBase64(null);
     setRawText("");
+    setError(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+  };
+
+  // Helper to ensure file is read as base64 or text before sending
+  const readFileContents = async (file: File): Promise<{ base64?: string; text?: string }> => {
+    const isTxt = file.type === "text/plain" || file.name.endsWith(".txt");
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      if (isTxt) {
+        reader.onload = () => resolve({ text: (reader.result as string) || "" });
+        reader.onerror = () => reject(new Error("Failed to read text file."));
+        reader.readAsText(file);
+      } else {
+        reader.onload = () => {
+          const res = (reader.result as string) || "";
+          resolve({ base64: res.split(",")[1] || "" });
+        };
+        reader.onerror = () => reject(new Error("Failed to read PDF file."));
+        reader.readAsDataURL(file);
+      }
+    });
   };
 
   // Handle parse request
@@ -110,24 +137,35 @@ export default function ResumeRecreator({ onParsed, colorTheme }: ResumeRecreato
 
     try {
       let bodyData: any = {};
+      let textContent = rawText;
 
       if (activeTab === "upload") {
         if (!selectedFile) {
           throw new Error("Please upload or drag a resume file first!");
         }
 
-        if (fileBase64) {
+        // If fileBase64 or rawText is not yet populated, read it now
+        if (!fileBase64 && !rawText) {
+          const fileData = await readFileContents(selectedFile);
+          if (fileData.text) {
+            textContent = fileData.text;
+            setRawText(fileData.text);
+            bodyData = { rawText: fileData.text };
+          } else if (fileData.base64) {
+            setFileBase64(fileData.base64);
+            bodyData = { fileBase64: fileData.base64, mimeType: selectedFile.type || "application/pdf" };
+          }
+        } else if (fileBase64) {
           bodyData = { fileBase64, mimeType: selectedFile.type || "application/pdf" };
         } else if (rawText) {
           bodyData = { rawText };
-        } else {
-          throw new Error("Could not process the uploaded file. Try pasting the plain text instead.");
         }
       } else {
         if (!rawText.trim()) {
           throw new Error("Please paste your existing resume content first!");
         }
-        bodyData = { rawText };
+        bodyData = { rawText: rawText.trim() };
+        textContent = rawText.trim();
       }
 
       const token = await getAuthToken();
@@ -138,47 +176,90 @@ export default function ResumeRecreator({ onParsed, colorTheme }: ResumeRecreato
         headers["Authorization"] = `Bearer ${token}`;
       }
 
-      const response = await fetch("/api/ai/parse-resume", {
-        method: "POST",
-        headers,
-        body: JSON.stringify(bodyData),
-      });
+      let parsedSuccessfully = false;
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to parse resume content.");
+      try {
+        const response = await fetch("/api/ai/parse-resume", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(bodyData),
+        });
+
+        const data = await response.json().catch(() => ({}));
+
+        if (response.ok && data.parsedResume) {
+          const validResume = normalizeResumeData(data.parsedResume);
+          const hasContent = !!(
+            validResume.personalInfo.fullName ||
+            validResume.summary ||
+            (validResume.workExperience && validResume.workExperience.length > 0) ||
+            (validResume.education && validResume.education.length > 0) ||
+            (validResume.skills && validResume.skills.length > 0)
+          );
+
+          if (hasContent) {
+            onParsed(validResume);
+            parsedSuccessfully = true;
+            return;
+          }
+        }
+
+        // If the server returned an error but we have textContent, fall back gracefully to client parser!
+        if (textContent && textContent.trim()) {
+          const clientParsed = normalizeResumeData(parseResumeText(textContent));
+          const hasContent = !!(
+            clientParsed.personalInfo.fullName ||
+            clientParsed.summary ||
+            (clientParsed.workExperience && clientParsed.workExperience.length > 0) ||
+            (clientParsed.education && clientParsed.education.length > 0) ||
+            (clientParsed.skills && clientParsed.skills.length > 0)
+          );
+
+          if (hasContent) {
+            onParsed(clientParsed);
+            parsedSuccessfully = true;
+            return;
+          }
+        }
+
+        if (data.error) {
+          throw new Error(data.error);
+        }
+      } catch (fetchErr: any) {
+        // If network / fetch failed but we have plain text content, client-side fallback
+        if (textContent && textContent.trim()) {
+          const clientParsed = normalizeResumeData(parseResumeText(textContent));
+          const hasContent = !!(
+            clientParsed.personalInfo.fullName ||
+            clientParsed.summary ||
+            (clientParsed.workExperience && clientParsed.workExperience.length > 0) ||
+            (clientParsed.education && clientParsed.education.length > 0) ||
+            (clientParsed.skills && clientParsed.skills.length > 0)
+          );
+
+          if (hasContent) {
+            onParsed(clientParsed);
+            parsedSuccessfully = true;
+            return;
+          }
+        }
+
+        throw fetchErr;
       }
 
-      if (data.parsedResume) {
-        const validation = ResumeDataSchema.safeParse(data.parsedResume);
-        if (!validation.success) {
-          console.warn("Resume parsing schema mismatch:", validation.error);
-          throw new Error("Extracted resume data had unexpected structure. Please check and retry.");
-        }
-
-        const validResume = validation.data;
-        // Check for scanned / empty text document
-        const hasContent = !!(
-          validResume.personalInfo.fullName ||
-          validResume.summary ||
-          (validResume.workExperience && validResume.workExperience.length > 0) ||
-          (validResume.education && validResume.education.length > 0) ||
-          (validResume.skills && validResume.skills.length > 0)
+      if (!parsedSuccessfully) {
+        throw new Error(
+          activeTab === "upload"
+            ? "Could not extract text from this document. Please copy and paste the plain text into the 'Paste Raw Text' tab instead."
+            : "Could not parse resume content. Please ensure text contains contact, experience, or skills information."
         );
-
-        if (!hasContent) {
-          throw new Error(
-            "This document appears to be scanned or contains non-selectable image text. Please copy and paste the plain text into the 'Paste Raw Text' tab instead."
-          );
-        }
-
-        onParsed(validResume);
-      } else {
-        throw new Error("Invalid response received from AI parsing engine.");
       }
     } catch (err: any) {
       console.error(err);
-      setError(err.message || "An unexpected error occurred while parsing. Please check your connection or GEMINI_API_KEY.");
+      setError(
+        err.message ||
+          "An unexpected error occurred while parsing. Please check your text or try pasting plain text."
+      );
     } finally {
       setIsLoading(false);
     }
@@ -209,6 +290,7 @@ GPA: 3.8 / 4.0
 
 SKILLS
 React, JavaScript, TypeScript, Node.js, Express, CSS, Tailwind CSS, PostgreSQL, Git, Agile Scrum`);
+    setError(null);
   };
 
   const isFormEmpty = activeTab === "upload" ? !selectedFile : !rawText.trim();
@@ -221,7 +303,7 @@ React, JavaScript, TypeScript, Node.js, Express, CSS, Tailwind CSS, PostgreSQL, 
           <span>Recreate with AI Resume Importer</span>
         </h3>
         <p className="text-xs text-slate-500 leading-normal">
-          Have an old resume? Upload your PDF/TXT document or paste raw text below. Our Gemini AI parsing engine will automatically analyze the structure, extract contacts, work experience, education history, and skills categories, and load them instantly into your builder dashboard!
+          Have an old resume? Upload your PDF/TXT document or paste raw text below. Our parsing engine will automatically analyze the structure, extract contacts, work experience, education history, and skills categories, and load them instantly into your builder dashboard!
         </p>
       </div>
 
@@ -346,7 +428,10 @@ React, JavaScript, TypeScript, Node.js, Express, CSS, Tailwind CSS, PostgreSQL, 
 
           <textarea
             value={rawText}
-            onChange={(e) => setRawText(e.target.value)}
+            onChange={(e) => {
+              setRawText(e.target.value);
+              if (error) setError(null);
+            }}
             placeholder="Paste old resume content here... (e.g., Name, Experience, Job Details, Education, Bullet points, Skills)"
             rows={12}
             className="w-full text-xs font-mono p-4 border border-slate-200 rounded-xl bg-slate-50/50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500 shadow-inner leading-relaxed resize-y"
@@ -355,9 +440,23 @@ React, JavaScript, TypeScript, Node.js, Express, CSS, Tailwind CSS, PostgreSQL, 
       )}
 
       {error && (
-        <div className="flex items-start space-x-2 p-3 bg-red-50 text-red-700 text-xs rounded-lg border border-red-100">
-          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          <p className="font-semibold leading-normal">{error}</p>
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-3 bg-red-50 text-red-700 text-xs rounded-lg border border-red-100">
+          <div className="flex items-start space-x-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <p className="font-semibold leading-normal">{error}</p>
+          </div>
+          {activeTab === "upload" && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("paste");
+                setError(null);
+              }}
+              className="text-[11px] font-bold bg-white text-indigo-700 border border-indigo-200 px-3 py-1 rounded-md shadow-sm hover:bg-indigo-50 transition-colors shrink-0 cursor-pointer"
+            >
+              Paste Text Instead
+            </button>
+          )}
         </div>
       )}
 
