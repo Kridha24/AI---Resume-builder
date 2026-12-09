@@ -77,7 +77,7 @@ flowchart LR
 
 - **Zero-Hallucination Tailoring:** Extracts deterministic candidate facts and validates LLM change proposals against unverified fact IDs and fabricated numeric metrics before diff approval.
 - **Deterministic Sub-15ms Local Engines:** 5-factor weighted JD alignment scoring, punctuation-aware skill/alias matching (`C++`, `.NET`, `CI/CD` without `Java`/`JavaScript` false positives), and 32-bit FNV-1a staleness hashing run locally at zero LLM cost.
-- **Automated Verification:** 31 unit tests across 6 Vitest suites covering factual grounding, schema validation, skill matching, alignment scoring, date normalization, and user isolation.
+- **Automated Verification:** 44 unit & regression tests across 9 Vitest suites covering factual grounding, JD quality gating, offline heuristic resume parsing, schema validation, skill matching, alignment scoring, date normalization, and user isolation.
 
 > See the full **[Low-Level Design (`docs/LLD.md`)](./docs/LLD.md)** for sequence diagrams, algorithm specs, latency/timeout budgets, test matrix, and scalability trade-offs.
 
@@ -126,7 +126,8 @@ flowchart LR
 │   │   ├── alignmentScore.ts       # Deterministic weighted JD alignment scoring engine
 │   │   ├── dateUtils.ts            # Date formatting & normalization utilities
 │   │   ├── hashing.ts              # Session hashing for ATS scan staleness detection
-│   │   └── keywordMatcher.ts       # Skill & keyword matching helpers
+│   │   ├── keywordMatcher.ts       # Skill & keyword matching helpers
+│   │   └── resumeParser.ts         # Offline heuristic resume parser & schema normalizer
 │   ├── App.tsx                     # Root app shell, builder workspace & state sync
 │   ├── data.ts                     # Curated role presets (SWE, PM, Designer)
 │   ├── firebase.ts                 # Firebase Auth & Firestore client initialization

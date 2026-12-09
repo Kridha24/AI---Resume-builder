@@ -26,11 +26,12 @@ flowchart TD
     end
 
     subgraph Backend["Express API Layer (src/serverApp.ts)"]
+        MW0["Request ID Tracer (X-Request-Id)"]
         MW1["Route-Scoped JSON Body Parser (250KB / 10MB)"]
         MW2["authMiddleware (Firebase Bearer JWT)"]
         MW3["Sliding-Window Rate Limiter (15-45 req/min)"]
-        San["Prompt Injection Defense (XML Tag Boundary)"]
-        Timeout["withTimeout Guard (30s / 35s)"]
+        San["Pre-LLM JD Quality Gate + Prompt Injection Sanitizer"]
+        Timeout["withTimeout Guard (25-35s) + Model & Heuristic Fallback"]
         Val["Zod Schema Validator + validateChangeProposal()"]
     end
 
@@ -48,8 +49,8 @@ flowchart TD
     AS --> KM
     TE --> KM
 
-    Client -->|"/api/ai/* (JSON + Bearer Token)"| MW1
-    MW1 --> MW2 --> MW3 --> San --> Timeout --> Gemini
+    Client -->|"/api/ai/* (JSON + Bearer Token)"| MW0
+    MW0 --> MW1 --> MW2 --> MW3 --> San --> Timeout --> Gemini
     Gemini --> Val --> Client
 
     Client --> FBAuth
@@ -75,11 +76,16 @@ sequenceDiagram
     participant Engine as tailoringEngine.ts
 
     U->>API: POST /api/ai/parse-jd (rawText)
-    API->>API: sanitizeAndWrapContent() XML boundary
-    API->>LLM: generateContent (JSON mode, 30s timeout)
-    LLM-->>API: Raw JSON TargetJob
-    API->>API: TargetJobSchema.safeParse()
-    API-->>U: 200 { targetJob }
+    API->>API: detectJobDescriptionQuality(rawText)
+    alt Multiple roles or title-only input
+        API-->>U: 422 MULTIPLE_ROLES_DETECTED / TITLE_ONLY_DETECTED (<16ms, 0 LLM tokens)
+    else Valid JD
+        API->>API: sanitizeAndWrapContent() XML boundary
+        API->>LLM: generateContent (JSON mode, 30s timeout)
+        LLM-->>API: Raw JSON TargetJob
+        API->>API: TargetJobSchema.safeParse()
+        API-->>U: 200 { targetJob, requestId }
+    end
 
     U->>Engine: extractCandidateFacts(masterProfile)
     U->>Engine: mapRequirementsToEvidence(targetJob, masterProfile)
@@ -132,13 +138,15 @@ Score = round(0.40 * R + 0.15 * P + 0.25 * E + 0.10 * D + 0.10 * Q)
 - **32-bit FNV-1a Hashing ([`src/utils/hashing.ts`](../src/utils/hashing.ts)):** `computeSessionHash(resumeData, jobDescription)` produces a deterministic `${resumeHash}_${jdHash}` signature in $O(n)$ time across browser and Node with zero crypto dependencies. Used by [`AtsReviewPanel.tsx`](../src/components/AtsReviewPanel.tsx) to alert users when edits invalidate a previous ATS scan.
 - **Safe Date Formatting ([`src/utils/dateUtils.ts`](../src/utils/dateUtils.ts)):** Normalizes `YYYY-MM`, `YYYY-MM-DD`, `MM/YYYY`, `Month YYYY`, year-only, ranges, `Present/Current`, and freeform text without invoking ambiguous `new Date()` parsing or emitting `"Invalid Date"`.
 
-### 2.6 API Middleware & Security Pipeline ([`src/serverApp.ts`](../src/serverApp.ts))
-1. **Route-Scoped Body Limits:** `10mb` JSON limit on `/parse-resume` and `/parse-jd` (supporting base64 PDF uploads up to `8 MB`); `250kb` default limit on all other routes.
-2. **Auth Context (`authMiddleware`):** Parses `Authorization: Bearer <token>`, checks JWT `exp` (returning `401` on expiration), and binds `req.userId` / `req.userEmail` for rate-limit scoping.
-3. **Sliding-Window Rate Limiter (`rateLimiter`):** Per-`userId` (or client IP) sliding window (`60s`) returning HTTP `429` with `Retry-After` header.
-4. **Prompt Injection Defense (`sanitizeAndWrapContent`):** Neutralizes closing tags and wraps untrusted resume/JD text in `<untrusted_document_content>...</untrusted_document_content>` tags.
-5. **Timeout Wrapper (`withTimeout`):** Races Gemini API promises against `30s` or `35s` timers with guaranteed `clearTimeout()` cleanup.
-6. **Strict Schema Enforcement:** Parses JSON outputs through Zod v4 schemas (`ResumeDataSchema`, `TargetJobSchema`, `ChangeProposalSchema`, `AtsReviewResultSchema`) before responding.
+### 2.6 API Middleware, Resilience & Security Pipeline ([`src/serverApp.ts`](../src/serverApp.ts))
+1. **Request Tracing:** Assigns `X-Request-Id` on every request and propagates it into JSON responses and structured error codes (`INVALID_INPUT`, `MULTIPLE_ROLES_DETECTED`, `TITLE_ONLY_DETECTED`, `AI_TIMEOUT`, `AI_QUOTA_EXCEEDED`, `NOT_FOUND`).
+2. **Route-Scoped Body Limits:** `10mb` JSON limit on `/parse-resume` and `/parse-jd` (with client-side PDF size check for Vercel's 4.5 MB serverless cap); `250kb` default limit on all other routes.
+3. **Auth Context (`authMiddleware`):** Parses `Authorization: Bearer <token>`, checks JWT `exp` (returning `401` on expiration), and binds `req.userId` / `req.userEmail` for rate-limit scoping.
+4. **Sliding-Window Rate Limiter (`rateLimiter`):** Per-`userId` (or client IP) sliding window (`60s`) returning HTTP `429` with `Retry-After` header.
+5. **Pre-LLM JD Quality Gate (`detectJobDescriptionQuality`):** Rejects multi-role title lists (`422 MULTIPLE_ROLES_DETECTED`) and title-only inputs (`422 TITLE_ONLY_DETECTED`) before invoking Gemini.
+6. **Prompt Injection Defense (`sanitizeAndWrapContent`):** Neutralizes closing tags and wraps untrusted resume/JD text in `<untrusted_document_content>...</untrusted_document_content>` tags.
+7. **Timeout, Model Fallback & Offline Heuristic Parser:** Races Gemini API promises against `25–35s` timers (`withTimeout`) with `maxDuration: 60` in `vercel.json`. On `/api/ai/parse-resume`, falls back across candidate Gemini models (`GEMINI_MODEL` -> `gemini-2.5-flash` -> `gemini-2.0-flash`) and degrades gracefully to a zero-dependency PDF stream extractor (`zlib.inflateSync`) + offline heuristic parser ([`src/utils/resumeParser.ts`](../src/utils/resumeParser.ts)).
+8. **Strict Schema Enforcement & JSON 404 Guard:** Validates JSON outputs with Zod v4 schemas and guarantees unmatched `/api/*` paths return JSON `404` instead of SPA HTML.
 
 ---
 
@@ -167,8 +175,10 @@ Defined in [`firebase-blueprint.json`](../firebase-blueprint.json) and enforced 
 | Punctuation-Aware Skill Matching (`matchSkill`) | `1–2 ms` | $O(K \cdot A \cdot N)$ |
 | Fact Extraction & Evidence Mapping | `2 ms` | $O(R \cdot F)$ |
 | Proposal Validation (`validateChangeProposal`) | `< 1 ms` | $O(F + M)$ |
-| Deterministic 5-Factor Alignment Score | `1–4 ms` | $O(S \cdot T)$ |
-| Full Unit Test Suite (31 tests, 6 files) | `~310 ms` total (`39 ms` pure tests) | — |
+| Deterministic 5-Factor Alignment Score | `1–15 ms` | $O(S \cdot T)$ |
+| Pre-LLM JD Quality Gate (`POST /api/ai/parse-jd` invalid input) | `1–16 ms` | $O(L)$ |
+| Offline Heuristic Resume Parser (`parseResumeText`) | `1–18 ms` | $O(N)$ |
+| Full Unit & Regression Test Suite (44 tests, 9 files) | `~600 ms` total (`231 ms` pure tests) | — |
 
 ### 4.2 External AI Endpoints (Configured Timeouts & Rate Limits)
 
@@ -185,7 +195,7 @@ Defined in [`firebase-blueprint.json`](../firebase-blueprint.json) and enforced 
 | `POST /api/ai/audit-cliche` | `30 req/min` | `30 s` | `250 KB` |
 | `POST /api/ai/skill-gap` | `30 req/min` | `30 s` | `250 KB` |
 | `POST /api/ai/generate-cover-letter` | `20 req/min` | `30 s` | `250 KB` |
-| `POST /api/ai/parse-resume` | `20 req/min` | `35 s` | `10 MB` |
+| `POST /api/ai/parse-resume` | `20 req/min` | `25 s` / model | `10 MB` |
 | `POST /api/ai/tailor-staged` | `20 req/min` | `35 s` | `250 KB` |
 | `POST /api/ai/translate-resume` | `15 req/min` | `35 s` | `250 KB` |
 
@@ -193,7 +203,7 @@ Defined in [`firebase-blueprint.json`](../firebase-blueprint.json) and enforced 
 
 ## 5. Automated Test Suite
 
-Run locally via `npx vitest run` (**6 test files, 31 passing tests**):
+Run locally via `npx vitest run` (**9 test files, 44 passing tests**):
 
 | Test File | Tests | Verified Behaviors |
 | --- | :---: | --- |
@@ -203,6 +213,9 @@ Run locally via `npx vitest run` (**6 test files, 31 passing tests**):
 | [`tests/keywordMatcher.test.ts`](../tests/keywordMatcher.test.ts) | 5 | Punctuation skills (`C++`, `C#`, `.NET`, `Node.js`, `CI/CD`), preventing `Java` / `JavaScript` substring false positives, case-insensitivity & alias matching, matched/missing categorization, canonical display names |
 | [`tests/schemasAndValidation.test.ts`](../tests/schemasAndValidation.test.ts) | 6 | Empty-object defaults on `ResumeDataSchema`, full resume normalization, `TargetJobSchema` defaults, `ChangeProposalSchema` validation, rejecting malformed `AtsReviewResultSchema`, validating compliant ATS responses |
 | [`tests/userIsolation.test.ts`](../tests/userIsolation.test.ts) | 4 | Distinct per-`uid` & anonymous `localStorage` keys, deterministic FNV-1a session hashes, hash invalidation on resume/JD changes, unresolved `[placeholder]` bracket detection |
+| [`tests/parseJdRegression.test.ts`](../tests/parseJdRegression.test.ts) | 8 | `400 INVALID_INPUT`, `422 MULTIPLE_ROLES_DETECTED`, `422 TITLE_ONLY_DETECTED`, concise valid JD preservation, `503 MISSING_AI_CONFIG`, JSON `404` on unknown `/api/*` routes, schema validation, matching handoff |
+| [`tests/parseJdTrace.test.ts`](../tests/parseJdTrace.test.ts) | 1 | Multi-role JD regression trace returning `422` JSON payload with `detectedRoles` and `requestId` |
+| [`tests/parseResume.test.ts`](../tests/parseResume.test.ts) | 4 | Offline heuristic extraction of personal info/experience/education/skills, `normalizeResumeData` resilience on malformed LLM output, HTTP `200` heuristic fallback without AI key, HTTP `400` on empty body |
 
 ---
 
