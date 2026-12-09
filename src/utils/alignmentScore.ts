@@ -1,5 +1,5 @@
-import { ResumeData, TargetJob, AlignmentScore } from "../types";
-import { categorizeSkillsAgainstText, matchSkill } from "./keywordMatcher";
+import type { ResumeData, TargetJob, AlignmentScore } from "../types.js";
+import { categorizeSkillsAgainstText, matchSkill } from "./keywordMatcher.js";
 
 export const SCORE_WEIGHTS = {
   requiredSkills: 0.40,

@@ -1,5 +1,5 @@
-import { ResumeData, TargetJob, RequirementMatch, ChangeProposal, CandidateFact } from "../types";
-import { matchSkill } from "../utils/keywordMatcher";
+import type { ResumeData, TargetJob, RequirementMatch, ChangeProposal, CandidateFact } from "../types.js";
+import { matchSkill } from "../utils/keywordMatcher.js";
 
 /**
  * Extracts verifiable candidate facts from a master profile with deterministic fact IDs.

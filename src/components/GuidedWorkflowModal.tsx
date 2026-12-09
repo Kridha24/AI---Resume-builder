@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Plus,
   Trash2,
+  Loader2,
 } from "lucide-react";
 import {
   ResumeData,
@@ -32,6 +33,7 @@ import {
 } from "../services/tailoringEngine";
 import { ChangeReviewPanel } from "./ChangeReviewPanel";
 import { getAuthToken } from "../firebase";
+import { normalizeResumeData, parseResumeText } from "../utils/resumeParser";
 
 interface GuidedWorkflowModalProps {
   isOpen: boolean;
@@ -64,6 +66,8 @@ export const GuidedWorkflowModal: React.FC<GuidedWorkflowModalProps> = ({
   const [candidateProfile, setCandidateProfile] = useState<ResumeData>(currentResume);
   const [isParsingResume, setIsParsingResume] = useState(false);
   const [resumeParseError, setResumeParseError] = useState<string | null>(null);
+  const [isPastingResume, setIsPastingResume] = useState(false);
+  const [pastedResumeText, setPastedResumeText] = useState("");
 
   // Target Job State
   const [rawJdText, setRawJdText] = useState("");
@@ -98,7 +102,55 @@ export const GuidedWorkflowModal: React.FC<GuidedWorkflowModalProps> = ({
     setIsParsingResume(true);
     setResumeParseError(null);
 
+    const isTxt = file.type === "text/plain" || file.name.endsWith(".txt");
+
+    if (!isTxt && file.size > 3.2 * 1024 * 1024) {
+      setResumeParseError(
+        "File is too large for serverless upload (max ~3 MB for PDF). Please compress the PDF or use the 'Paste Text' option."
+      );
+      setIsParsingResume(false);
+      return;
+    }
+
     try {
+      if (isTxt) {
+        const textReader = new FileReader();
+        textReader.onload = async () => {
+          try {
+            const raw = (textReader.result as string) || "";
+            const token = await getAuthToken();
+            const res = await fetch("/api/ai/parse-resume", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: JSON.stringify({ rawText: raw }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (data.parsedResume) {
+              setCandidateProfile(normalizeResumeData(data.parsedResume));
+              setStep("candidate_profile");
+            } else {
+              setCandidateProfile(normalizeResumeData(parseResumeText(raw)));
+              setStep("candidate_profile");
+            }
+          } catch {
+            const raw = (textReader.result as string) || "";
+            setCandidateProfile(normalizeResumeData(parseResumeText(raw)));
+            setStep("candidate_profile");
+          } finally {
+            setIsParsingResume(false);
+          }
+        };
+        textReader.onerror = () => {
+          setResumeParseError("Failed to read text file.");
+          setIsParsingResume(false);
+        };
+        textReader.readAsText(file);
+        return;
+      }
+
       const reader = new FileReader();
       reader.onload = async () => {
         try {
@@ -117,15 +169,17 @@ export const GuidedWorkflowModal: React.FC<GuidedWorkflowModalProps> = ({
             }),
           });
 
-          if (!res.ok) {
-            const errJson = await res.json().catch(() => ({}));
-            throw new Error(errJson.error || "Failed to parse resume document.");
-          }
-
-          const data = await res.json();
+          const data = await res.json().catch(() => ({}));
           if (data.parsedResume) {
-            setCandidateProfile(data.parsedResume);
+            setCandidateProfile(normalizeResumeData(data.parsedResume));
             setStep("candidate_profile");
+          } else {
+            throw new Error(
+              data.error ||
+                (res.status === 413
+                  ? "Uploaded file is too large. Please compress the PDF or use 'Paste Text'."
+                  : `Failed to parse resume document (HTTP ${res.status}).`)
+            );
           }
         } catch (err: any) {
           setResumeParseError(err.message || "Failed to process resume file.");
@@ -142,6 +196,39 @@ export const GuidedWorkflowModal: React.FC<GuidedWorkflowModalProps> = ({
       reader.readAsDataURL(file);
     } catch (err: any) {
       setResumeParseError(err.message || "Error reading file.");
+      setIsParsingResume(false);
+    }
+  };
+
+  const handleParsePastedResume = async () => {
+    if (!pastedResumeText.trim()) {
+      setResumeParseError("Please paste your resume content first.");
+      return;
+    }
+    setIsParsingResume(true);
+    setResumeParseError(null);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch("/api/ai/parse-resume", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ rawText: pastedResumeText.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data.parsedResume) {
+        setCandidateProfile(normalizeResumeData(data.parsedResume));
+        setStep("candidate_profile");
+      } else {
+        setCandidateProfile(normalizeResumeData(parseResumeText(pastedResumeText)));
+        setStep("candidate_profile");
+      }
+    } catch {
+      setCandidateProfile(normalizeResumeData(parseResumeText(pastedResumeText)));
+      setStep("candidate_profile");
+    } finally {
       setIsParsingResume(false);
     }
   };
@@ -481,40 +568,92 @@ export const GuidedWorkflowModal: React.FC<GuidedWorkflowModalProps> = ({
               </div>
 
               {workflowType === "tailor_existing" && (
-                <div className="mt-6 p-6 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
-                  <div>
-                    <h5 className="text-sm font-semibold text-slate-900">Choose resume source:</h5>
-                    <p className="text-xs text-slate-500">
-                      Upload a file or proceed with the resume currently open in your editor.
-                    </p>
+                <div className="mt-6 p-6 rounded-xl bg-slate-50 border border-slate-200 space-y-4">
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                    <div>
+                      <h5 className="text-sm font-semibold text-slate-900">Choose resume source:</h5>
+                      <p className="text-xs text-slate-500">
+                        Upload a file, paste plain text, or proceed with your active builder draft.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                      <input
+                        type="file"
+                        ref={fileInputRef}
+                        onChange={handleFileUpload}
+                        accept=".pdf,.txt"
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={isParsingResume}
+                        onClick={() => {
+                          setIsPastingResume(false);
+                          fileInputRef.current?.click();
+                        }}
+                        className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-white transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{isParsingResume ? "Parsing File..." : "Upload File"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsPastingResume(!isPastingResume)}
+                        className={`px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors flex items-center gap-1.5 cursor-pointer ${
+                          isPastingResume
+                            ? "bg-indigo-50 border-indigo-300 text-indigo-700"
+                            : "border-slate-300 text-slate-700 hover:bg-white"
+                        }`}
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>Paste Text</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleUseCurrentResume}
+                        className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer"
+                      >
+                        <FileCheck className="w-3.5 h-3.5" />
+                        <span>Use Current Draft</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex items-center gap-3 w-full sm:w-auto">
-                    <input
-                      type="file"
-                      ref={fileInputRef}
-                      onChange={handleFileUpload}
-                      accept=".pdf,.doc,.docx,.txt"
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      disabled={isParsingResume}
-                      onClick={() => fileInputRef.current?.click()}
-                      className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-white transition-colors flex items-center gap-2"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      {isParsingResume ? "Parsing File..." : "Upload File"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleUseCurrentResume}
-                      className="px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors flex items-center gap-2 shadow-sm"
-                    >
-                      <FileCheck className="w-3.5 h-3.5" />
-                      Use Current Draft
-                    </button>
-                  </div>
+                  {isPastingResume && (
+                    <div className="pt-3 border-t border-slate-200/80 space-y-3">
+                      <label className="block text-xs font-semibold text-slate-700">
+                        Paste Existing Resume Content:
+                      </label>
+                      <textarea
+                        rows={6}
+                        value={pastedResumeText}
+                        onChange={(e) => setPastedResumeText(e.target.value)}
+                        placeholder="Paste your existing resume here (Name, contact info, experience, education, skills)..."
+                        className="w-full p-3 rounded-lg border border-slate-300 text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={isParsingResume || !pastedResumeText.trim()}
+                          onClick={handleParsePastedResume}
+                          className="px-4 py-2 bg-indigo-600 text-white text-xs font-bold rounded-lg hover:bg-indigo-700 transition-colors shadow disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {isParsingResume ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Parsing Resume...</span>
+                            </>
+                          ) : (
+                            <>
+                              <span>Extract Facts & Continue</span>
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

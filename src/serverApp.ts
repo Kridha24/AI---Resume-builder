@@ -1,5 +1,6 @@
 import express from "express";
 import dotenv from "dotenv";
+import zlib from "zlib";
 import { GoogleGenAI } from "@google/genai";
 import {
   ResumeDataSchema,
@@ -9,18 +10,19 @@ import {
   type ResumeData,
   type TargetJob,
   type ChangeProposal,
-} from "./schemas";
+} from "./schemas.js";
 import {
   extractCandidateFacts,
   validateChangeProposal,
-} from "./services/tailoringEngine";
+} from "./services/tailoringEngine.js";
+import { parseResumeText, normalizeResumeData } from "./utils/resumeParser.js";
 
 // Load environment variables
 dotenv.config();
 
 const app = express();
 
-export const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash";
+export const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
 // Initialize GoogleGenAI client (only if key exists)
 let ai: GoogleGenAI | null = null;
@@ -464,6 +466,44 @@ Return the response as a JSON array of strings. Do not include markdown code blo
   }
 );
 
+// Helper to extract text streams from PDF buffer without external dependencies
+export function extractTextFromPdfBuffer(buffer: Buffer): string {
+  try {
+    const content = buffer.toString("binary");
+    let extracted = "";
+    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let match: RegExpExecArray | null;
+
+    while ((match = streamRegex.exec(content)) !== null) {
+      const raw = Buffer.from(match[1], "binary");
+      let textChunk = "";
+      try {
+        textChunk = zlib.inflateSync(raw).toString("utf-8");
+      } catch {
+        textChunk = raw.toString("utf-8");
+      }
+
+      const tjRegex = /\(([^)]+)\)\s*Tj/g;
+      let tjMatch: RegExpExecArray | null;
+      while ((tjMatch = tjRegex.exec(textChunk)) !== null) {
+        extracted += tjMatch[1] + " ";
+      }
+
+      const arrayRegex = /\[(.*?)\]\s*TJ/g;
+      let arrMatch: RegExpExecArray | null;
+      while ((arrMatch = arrayRegex.exec(textChunk)) !== null) {
+        const parts = arrMatch[1].match(/\(([^)]+)\)/g);
+        if (parts) {
+          extracted += parts.map((p) => p.slice(1, -1)).join("") + " ";
+        }
+      }
+    }
+    return extracted.trim();
+  } catch {
+    return "";
+  }
+}
+
 // AI Endpoint: Parse resume
 apiRouter.post(
   "/ai/parse-resume",
@@ -477,10 +517,47 @@ apiRouter.post(
       });
     }
 
+    const fallbackHeuristic = (text: string, method = "heuristic") => {
+      try {
+        const parsed = parseResumeText(text);
+        const normalized = normalizeResumeData(parsed);
+        return res.json({
+          parsedResume: normalized,
+          parseMethod: method,
+        });
+      } catch (err: any) {
+        return res.status(500).json({
+          error: "Failed to parse resume text: " + err.message,
+        });
+      }
+    };
+
+    // If AI is not configured, run heuristic parser directly
     if (!ai) {
-      return res.status(503).json({
-        error: "AI services are not configured. Please configure GEMINI_API_KEY in Vercel Environment Variables.",
-      });
+      if (rawText && typeof rawText === "string" && rawText.trim()) {
+        return fallbackHeuristic(rawText, "heuristic");
+      }
+
+      if (fileBase64) {
+        try {
+          const buf = Buffer.from(fileBase64, "base64");
+          let extracted = "";
+          if (mimeType && mimeType.includes("text")) {
+            extracted = buf.toString("utf-8");
+          } else {
+            extracted = extractTextFromPdfBuffer(buf);
+          }
+          if (extracted && extracted.trim().length > 30) {
+            return fallbackHeuristic(extracted, "heuristic");
+          }
+        } catch {}
+
+        return res.status(503).json({
+          code: "AI_CONFIG_REQUIRED_FOR_PDF",
+          error:
+            "AI services are not configured. Please paste your resume text into the 'Paste Raw Text' tab instead.",
+        });
+      }
     }
 
     try {
@@ -573,36 +650,78 @@ Return only valid, parseable JSON conforming to this schema. Ensure every item h
         contents = `${systemInstruction}\n\nRaw Resume Content:\n${wrapped}`;
       }
 
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: contents,
-          config: {
-            responseMimeType: "application/json",
-          },
-        }),
-        35000,
-        "Resume parsing"
-      );
+      // Try candidate models in order of preference
+      const candidateModels = [
+        GEMINI_MODEL,
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+      ];
+      const uniqueModels = Array.from(new Set(candidateModels));
+
+      let response: any = null;
+      let lastAiError: any = null;
+
+      for (const modelName of uniqueModels) {
+        try {
+          response = await withTimeout(
+            ai.models.generateContent({
+              model: modelName,
+              contents: contents,
+              config: {
+                responseMimeType: "application/json",
+              },
+            }),
+            25000,
+            `Resume parsing (${modelName})`
+          );
+          if (response && response.text) break;
+        } catch (err: any) {
+          lastAiError = err;
+          const msg = String(err?.message || err || "");
+          console.warn(`Model ${modelName} failed during resume parsing:`, msg);
+          if (
+            msg.includes("API key not valid") ||
+            msg.includes("UNAUTHENTICATED") ||
+            msg.includes("PERMISSION_DENIED") ||
+            msg.includes("401") ||
+            msg.includes("403")
+          ) {
+            break;
+          }
+        }
+      }
+
+      if (!response || !response.text) {
+        throw lastAiError || new Error("Failed to generate response from Gemini AI.");
+      }
 
       const responseText = response.text?.trim() || "{}";
       const parsedJson = JSON.parse(responseText);
 
-      const validated = ResumeDataSchema.safeParse(parsedJson);
-      if (!validated.success) {
-        console.warn(
-          "Resume parsing schema warnings (using raw fallback):",
-          validated.error.issues
-        );
-        return res.json({ parsedResume: parsedJson });
+      // Deeply normalize with normalizeResumeData to guarantee valid schema and assign missing IDs
+      const normalized = normalizeResumeData(parsedJson);
+      res.json({ parsedResume: normalized, parseMethod: "ai" });
+    } catch (error: any) {
+      console.warn("AI Parse Resume Error, trying heuristic fallback:", error.message);
+      if (rawText && typeof rawText === "string" && rawText.trim()) {
+        return fallbackHeuristic(rawText, "heuristic_fallback");
+      }
+      if (fileBase64) {
+        try {
+          const buf = Buffer.from(fileBase64, "base64");
+          let extracted = "";
+          if (mimeType && mimeType.includes("text")) {
+            extracted = buf.toString("utf-8");
+          } else {
+            extracted = extractTextFromPdfBuffer(buf);
+          }
+          if (extracted && extracted.trim().length > 30) {
+            return fallbackHeuristic(extracted, "heuristic_fallback");
+          }
+        } catch {}
       }
 
-      res.json({ parsedResume: validated.data });
-    } catch (error: any) {
-      console.error("AI Parse Resume Error:", error);
-      res
-        .status(500)
-        .json({ error: error.message || "Failed to parse resume text." });
+      res.status(500).json({ error: error.message || "Failed to parse resume text." });
     }
   }
 );
